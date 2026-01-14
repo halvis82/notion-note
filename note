@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+import json
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+CONFIG_PATH = Path.home() / ".config" / "notion-note" / "settings.json"
+
+DEFAULT_CONFIG = {
+    "api_key": "YOUR_NOTION_API_KEY",
+    "page_id": "YOUR_PAGE_ID",
+    "bullet_points": False
+}
+
+SETUP_INSTRUCTIONS = """
+=== Notion Note CLI Setup ===
+
+Config file created at: {config_path}
+
+To use this tool, you need to configure it:
+
+1. GET AN API KEY:
+   - Go to https://www.notion.so/my-integrations
+   - Click "New integration"
+   - Give it a name and select your workspace
+   - Copy the "Internal Integration Secret" (starts with "ntn_")
+
+2. GET YOUR PAGE ID:
+   - Open the Notion page you want to append notes to
+   - Copy the URL, it looks like:
+     https://www.notion.so/yourname/Page-Name-abc123def456...
+   - The page ID is the 32-character string at the end (abc123def456...)
+
+3. CONNECT THE INTEGRATION TO YOUR PAGE:
+   - Open your Notion page
+   - Click the "..." menu (top right)
+   - Go to "Connections" and add your integration
+
+4. EDIT THE CONFIG FILE:
+   {config_path}
+
+   Set these values:
+   - "api_key": your integration secret
+   - "page_id": the 32-character page ID
+   - "bullet_points": true for bullet points, false for plain paragraphs
+
+Then run: note "your message here"
+"""
+
+def load_config():
+    if not CONFIG_PATH.exists():
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(CONFIG_PATH, "w") as f:
+            json.dump(DEFAULT_CONFIG, f, indent=2)
+        print(SETUP_INSTRUCTIONS.format(config_path=CONFIG_PATH))
+        sys.exit(0)
+    with open(CONFIG_PATH) as f:
+        return json.load(f)
+
+def api_request(url, api_key, method="GET", data=None):
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Authorization", f"Bearer {api_key}")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Notion-Version", "2022-06-28")
+    with urllib.request.urlopen(req) as response:
+        return json.loads(response.read().decode())
+
+def get_page_title(page_id, api_key):
+    """Fetch the page title from Notion."""
+    try:
+        url = f"https://api.notion.com/v1/pages/{page_id}"
+        result = api_request(url, api_key)
+        # Title can be in different places depending on page type
+        props = result.get("properties", {})
+        if "title" in props:
+            title_arr = props["title"].get("title", [])
+            if title_arr:
+                return title_arr[0].get("plain_text", "Untitled")
+        # For pages, check the title property
+        for prop in props.values():
+            if prop.get("type") == "title":
+                title_arr = prop.get("title", [])
+                if title_arr:
+                    return title_arr[0].get("plain_text", "Untitled")
+        return "Untitled"
+    except Exception:
+        return "Unknown"
+
+def is_empty_block(block):
+    """Check if a block is empty (no text content)."""
+    block_type = block.get("type")
+    if block_type in ("paragraph", "bulleted_list_item", "numbered_list_item"):
+        rich_text = block.get(block_type, {}).get("rich_text", [])
+        text = "".join(t.get("plain_text", "") for t in rich_text).strip()
+        return text == ""
+    return False
+
+def remove_trailing_empty_blocks(page_id, api_key):
+    """Remove empty blocks from the end of the page."""
+    url = f"https://api.notion.com/v1/blocks/{page_id}/children"
+    result = api_request(url, api_key)
+    blocks = result.get("results", [])
+
+    # Find trailing empty blocks
+    to_delete = []
+    for block in reversed(blocks):
+        if is_empty_block(block):
+            to_delete.append(block["id"])
+        else:
+            break
+
+    # Delete them
+    for block_id in to_delete:
+        delete_url = f"https://api.notion.com/v1/blocks/{block_id}"
+        api_request(delete_url, api_key, method="DELETE")
+
+def append_note(text):
+    start_time = time.time()
+
+    config = load_config()
+    api_key = config["api_key"]
+    page_id = config["page_id"].replace("-", "")
+
+    if api_key == "YOUR_NOTION_API_KEY" or page_id == "YOUR_PAGE_ID":
+        print(f"Error: Config not set up. Edit {CONFIG_PATH}")
+        print("Run 'note' without arguments for setup instructions.")
+        sys.exit(1)
+
+    # Get page title for confirmation message
+    page_title = get_page_title(page_id, api_key)
+
+    # Remove trailing empty blocks first
+    try:
+        remove_trailing_empty_blocks(page_id, api_key)
+    except Exception:
+        pass  # Continue even if this fails
+
+    url = f"https://api.notion.com/v1/blocks/{page_id}/children"
+
+    use_bullets = config.get("bullet_points", False)
+    block_type = "bulleted_list_item" if use_bullets else "paragraph"
+
+    payload = {
+        "children": [{
+            "object": "block",
+            "type": block_type,
+            block_type: {
+                "rich_text": [{"type": "text", "text": {"content": text}}]
+            }
+        }]
+    }
+
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="PATCH")
+    req.add_header("Authorization", f"Bearer {api_key}")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Notion-Version", "2022-06-28")
+
+    try:
+        with urllib.request.urlopen(req) as response:
+            if response.status == 200:
+                elapsed = time.time() - start_time
+                print(f"Note added to \"{page_title}\" ({elapsed:.2f}s)")
+            else:
+                print(f"Error: {response.status}")
+    except urllib.error.HTTPError as e:
+        error_body = e.read().decode()
+        print(f"Error {e.code}: {error_body}")
+        sys.exit(1)
+
+def show_help():
+    config = load_config()
+    if config.get("api_key") == "YOUR_NOTION_API_KEY" or config.get("page_id") == "YOUR_PAGE_ID":
+        print(SETUP_INSTRUCTIONS.format(config_path=CONFIG_PATH))
+    else:
+        print("Usage: note \"your note text\"")
+        print(f"\nConfig: {CONFIG_PATH}")
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        show_help()
+        sys.exit(0)
+
+    append_note(" ".join(sys.argv[1:]))

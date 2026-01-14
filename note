@@ -159,11 +159,15 @@ def append_note(text):
 
     try:
         with urllib.request.urlopen(req) as response:
-            if response.status == 200:
+            result = json.loads(response.read().decode())
+            # Verify the block was actually created
+            created_blocks = result.get("results", [])
+            if created_blocks and created_blocks[0].get("id"):
                 elapsed = time.time() - start_time
                 print(f"Note added to \"{page_title}\" ({elapsed:.2f}s)")
             else:
-                print(f"Error: {response.status}")
+                print("Error: API returned success but no block was created")
+                sys.exit(1)
     except urllib.error.HTTPError as e:
         error_body = e.read().decode()
         print(f"Error {e.code}: {error_body}")
